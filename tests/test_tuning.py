@@ -4,9 +4,11 @@ import tempfile
 import time
 import unittest
 import zlib
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -14,19 +16,21 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
-from tests.workflows import filled_example
-from app.chat import shared_prompts, tuning, updates
+from tests.workflows import add_native_checkpoint, filled_example
+from app.chat import sdxl_consent, shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
 from app.chat.bot import Bot
 from app.chat.bot import jobs as bot_jobs
 from app.comfy import api as comfy_api
 from app.comfy import images as comfy_images
+from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.host.live import width
 from app.messaging import telegram_api, topic_sessions
+from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
@@ -296,6 +300,239 @@ class TuningTest(unittest.TestCase):
                         self.assertLessEqual(
                             max(width(entry["text"]) for entry in row), 18
                         )
+
+    def test_sdxl_agreement_keeps_tune_draft_until_submit_is_pressed_again(self):
+        group = self.groups[self.chat]
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        source_graph = graph()
+        source_graph["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        self.write_png("source.png", source_graph)
+        source = self.source("source.png")
+        self.button(source, "tune:")
+        panel = self.panels[-1]["message_id"]
+        before = self.messages[panel].copy()
+        draft = next(iter(group.tuning.drafts.values()))
+        notice = {
+            **self.message(self.chat, self.topic, 900, self.bot_id),
+            "from": {"id": self.bot_id, "is_bot": True},
+            "date": 1,
+            "document": {
+                "file_name": "LICENSE.md",
+                "file_size": 14_109,
+                "file_unique_id": "fixture-license",
+            },
+            "reply_to_message": source,
+        }
+
+        def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
+            notice["reply_markup"] = fields["reply_markup"]
+            return {"result": notice}
+
+        with patch.object(sdxl_consent, "upload", side_effect=upload) as send:
+            self.press(panel, "submit")
+            self.press(panel, "submit")
+        send.assert_called_once()
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.assertEqual(self.messages[panel], before)
+        data = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.update(
+            callback_query={
+                "id": "agree",
+                "message": notice,
+                "from": {"id": self.alice, "is_bot": False},
+                "data": data,
+            }
+        )
+        self.assertIn({"chat_id": self.chat, "message_id": 900}, self.deletions)
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.jobs.assert_not_called()
+        self.press(panel, "submit")
+        self.jobs.assert_called_once()
+        self.assertNotIn(draft, group.tuning.drafts.values())
+
+    def test_tune_native_preflight_and_final_denial_keep_the_same_draft(self):
+        group = self.groups[self.chat]
+        group.idle = SimpleNamespace(jobs=[])
+        group.renderer = Mock()
+        group.renderer.submit.side_effect = lambda *_args: Future()
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        workflow = json.loads(state.WORKFLOW.read_bytes())
+        add_native_checkpoint(workflow)
+        state.WORKFLOW.write_text(json.dumps(workflow), encoding="utf-8")
+        self.write_png("blank.png", None)
+        source = self.source("blank.png", native=False)
+        self.reply(source, "/tune@TestBot")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "defaults")
+        self.enter(panel, "positive", "synthetic fox")
+        self.enter(panel, "negative", "-")
+        token, draft = next(iter(group.tuning.drafts.items()))
+        before = self.messages[panel].copy()
+        notice = {
+            **self.message(self.chat, self.topic, 900, self.bot_id),
+            "from": {"id": self.bot_id, "is_bot": True},
+            "date": 1,
+            "document": {
+                "file_name": "LICENSE.md",
+                "file_size": 14_109,
+                "file_unique_id": "fixture-license",
+            },
+            "reply_to_message": source,
+        }
+
+        def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
+            notice["reply_markup"] = fields["reply_markup"]
+            return {"result": notice}
+
+        def preflight():
+            self.press(panel, "submit")
+            [(future, _)] = group.tuning.checkpoint_checks.items()
+            work, argument = group.renderer.submit.call_args.args
+            future.set_result(work(argument))
+            group.tuning.pump()
+
+        def render():
+            reply, job, canvas = self.jobs.call_args.args
+            future, progress = self.jobs.return_value
+            job(reply, canvas, progress)
+            future.set_result(None)
+            group.tuning.pump()
+
+        ordinary = graph()
+        builtin = graph()
+        builtin["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        progress = Mock(
+            owner=self.alice, saved=None, submission_started=False, tr=group.tr
+        )
+        self.jobs.return_value = Future(), progress
+        with (
+            patch.object(
+                comfy_models,
+                "preview_workflow",
+                side_effect=[
+                    comfy_api.ComfyError("cli_failed"),
+                    ordinary,
+                    builtin,
+                    builtin,
+                    builtin,
+                ],
+            ),
+            patch.object(sdxl_consent, "upload", side_effect=upload) as send,
+            patch.object(group, "output_folder", return_value=self.root),
+            patch.object(bot_jobs, "place_images"),
+            patch.multiple(
+                comfy_jobs,
+                start_comfy=Mock(),
+                use_available_models=Mock(),
+                check_comfy_workspace=Mock(),
+                watch_history=Mock(),
+                post_comfy=Mock(),
+                comfy=Mock(side_effect=comfy_jobs.Cancelled),
+            ),
+        ):
+            preflight()
+            self.jobs.assert_not_called()
+            send.assert_not_called()
+            self.assertEqual(self.deliveries[-1]["text"], group.tr("sdxl_notice_retry"))
+
+            preflight()
+            self.jobs.assert_called_once()
+            self.press(panel, "submit")
+            group.renderer.submit.assert_called()
+            self.jobs.assert_called_once()
+            render()
+            comfy_jobs.comfy.assert_not_called()
+            send.assert_called_once()
+            self.assertIs(group.tuning.drafts[token], draft)
+            self.assertEqual(self.messages[panel], before)
+            self.assertNotIn(token, group.tuning.pending_submissions)
+
+            data = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            self.update(
+                callback_query={
+                    "id": "agree-native",
+                    "message": notice,
+                    "from": {"id": self.alice, "is_bot": False},
+                    "data": data,
+                }
+            )
+            self.jobs.assert_called_once()
+            self.jobs.return_value = Future(), progress
+            progress.on_workflow.side_effect = lambda _workflow: setattr(
+                progress, "submission_started", True
+            )
+            preflight()
+            self.assertIs(group.tuning.drafts[token], draft)
+            render()
+            comfy_jobs.comfy.assert_called_once()
+        self.assertEqual(self.jobs.call_count, 2)
+        self.assertNotIn(token, group.tuning.drafts)
+
+    def test_supported_native_tune_keeps_draft_if_only_final_preview_finds_sdxl(self):
+        group = self.groups[self.chat]
+        group.renderer = Mock()
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        workflow = json.loads(state.WORKFLOW.read_bytes())
+        add_native_checkpoint(workflow)
+        nested = workflow["definitions"]["subgraphs"][0]["nodes"][0]
+        workflow_defaults.set_widget(nested, "ckpt_name", "ordinary.safetensors")
+        self.assertFalse(group.needs_checkpoint_preflight(workflow))
+        self.assertTrue(group.has_native_checkpoint_preview(workflow))
+        state.WORKFLOW.write_text(json.dumps(workflow), encoding="utf-8")
+        self.write_png("blank.png", None)
+        self.reply(self.source("blank.png", native=False), "/tune@TestBot")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "defaults")
+        self.enter(panel, "positive", "synthetic fox")
+        self.enter(panel, "negative", "-")
+        token, draft = next(iter(group.tuning.drafts.items()))
+        original_panel = self.messages[panel].copy()
+        builtin, ordinary = graph(), graph()
+        builtin["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        submitted = []
+
+        def render(canvas, progress):
+            progress.admit_image_workflow(canvas, resolved=True)
+            progress.submission_started = True
+            submitted.append(canvas)
+            raise comfy_jobs.Cancelled
+
+        def submit_from_panel():
+            future = Future()
+            progress = Mock(
+                owner=self.alice, saved=None, submission_started=False, tr=group.tr
+            )
+            self.jobs.return_value = future, progress
+            self.press(panel, "submit")
+            self.assertIs(group.tuning.drafts[token], draft)
+            group.renderer.submit.assert_not_called()
+            reply, job, canvas = self.jobs.call_args.args
+            job(reply, canvas, progress)
+            future.set_result(None)
+            group.tuning.pump()
+
+        with (
+            patch.object(
+                comfy_models, "preview_workflow", side_effect=[builtin, ordinary]
+            ),
+            patch.object(sdxl_consent, "upload", side_effect=OSError) as send,
+            patch.object(group, "output_folder", return_value=self.root),
+            patch.object(bot_jobs, "place_images"),
+            patch.object(bot_jobs, "render", side_effect=render),
+        ):
+            submit_from_panel()
+            send.assert_called_once()
+            self.assertEqual(submitted, [])
+            self.assertIs(group.tuning.drafts[token], draft)
+            self.assertEqual(self.messages[panel], original_panel)
+            self.assertNotIn(token, group.tuning.pending_submissions)
+            submit_from_panel()
+            self.assertEqual(len(submitted), 1)
+            send.assert_called_once()
+        self.assertNotIn(token, group.tuning.drafts)
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))

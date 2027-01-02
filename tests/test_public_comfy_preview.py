@@ -4,13 +4,16 @@ import os
 import socket
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app.comfy import comfy_launch, process, state
+from app.comfy import comfy_launch, models, process, state
 from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import LaunchPlan
 from app.comfy.process import preview_workflow, public_manager_state
+from app.setup.assets import CHECKPOINT
+from app.workflow.checkpoint_use import uses_builtin_checkpoint
 from app.workflow.prompts import process_dynamic_prompt, settle_prompt
 from tests.public_comfy import catalog_server, read_only_server
 
@@ -43,6 +46,274 @@ def canvas(nodes):
 
 
 class PromptPreviewTest(unittest.TestCase):
+    def test_checkpoint_branch_follows_a_boolean_primitive_as_public_cli_does(self):
+        graph_nodes = [
+            ("CheckpointLoaderSimple", [], [CHECKPOINT.name]),
+            ("CheckpointLoaderSimple", [], ["ordinary.safetensors"]),
+            (
+                "ComfySwitchNode",
+                [("on_true", 1), ("on_false", 2), ("switch", 3)],
+                [True],
+            ),
+            ("PrimitiveNode", [], [False]),
+            ("PreviewImage", [("images", 4)], []),
+        ]
+        workflow = {
+            "nodes": [
+                {
+                    "id": index,
+                    "type": kind,
+                    "mode": 0,
+                    "inputs": [{"name": name, "link": link} for name, link in inputs],
+                    "outputs": [],
+                    "widgets_values": widgets,
+                }
+                for index, (kind, inputs, widgets) in enumerate(graph_nodes, 1)
+            ],
+            "links": [
+                [1, 1, 0, 3, 0, "MODEL"],
+                [2, 2, 0, 3, 1, "MODEL"],
+                [3, 4, 0, 3, 2, "BOOLEAN"],
+                [4, 3, 0, 5, 0, "MODEL"],
+            ],
+        }
+        switch = workflow["nodes"][2]
+        switch["inputs"][2].update(type="BOOLEAN", widget={"name": "switch"})
+        workflow["nodes"][3]["outputs"] = [{"type": "BOOLEAN", "links": [3]}]
+        catalog = {
+            "CheckpointLoaderSimple": {
+                "input": {
+                    "required": {
+                        "ckpt_name": [[CHECKPOINT.name, "ordinary.safetensors"]]
+                    }
+                },
+                "input_order": {"required": ["ckpt_name"]},
+                "output": ["MODEL", "CLIP", "VAE"],
+            },
+            "ComfySwitchNode": {
+                "input": {"required": {"switch": ["BOOLEAN", {"default": True}]}},
+                "input_order": {"required": ["switch"]},
+                "output": ["MODEL"],
+            },
+            "PreviewImage": {
+                "input": {"required": {"images": ["IMAGE"]}},
+                "input_order": {"required": ["images"]},
+                "output_node": True,
+            },
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            catalog_server(self, Path(directory) / "ComfyUI", catalog) as calls,
+        ):
+            for selected in (False, True):
+                workflow["nodes"][3]["widgets_values"] = [selected]
+                before = deepcopy(workflow)
+                prompt = preview_workflow(workflow)
+                self.assertIs(prompt["3"]["inputs"]["switch"], selected)
+                self.assertIs(uses_builtin_checkpoint(workflow), selected)
+                self.assertIs(uses_builtin_checkpoint(prompt), selected)
+                self.assertEqual(workflow, before)
+            self.assertEqual(calls, [("GET", "/object_info")] * 2)
+
+    def test_native_preview_and_custom_catalog_distinguish_temporary_failure(self):
+        loader = {
+            "id": 1,
+            "type": "CheckpointLoaderSimple",
+            "widgets_values": [CHECKPOINT.name],
+        }
+        workflow = {
+            "nodes": [
+                {"id": 2, "type": "CheckpointGraph", "inputs": []},
+                {
+                    "id": 3,
+                    "type": "PreviewImage",
+                    "inputs": [{"name": "images", "link": 1}],
+                },
+            ],
+            "links": [[1, 2, 0, 3, 0, "IMAGE"]],
+            "definitions": {
+                "subgraphs": [{"id": "CheckpointGraph", "nodes": [loader]}]
+            },
+        }
+        self.assertTrue(models.has_possible_builtin_checkpoint(workflow))
+        compiled = {
+            "2:1": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": CHECKPOINT.name},
+            },
+            "3": {"class_type": "PreviewImage", "inputs": {"images": ["2:1", 0]}},
+        }
+        with patch.object(models, "preview_workflow", return_value=compiled) as preview:
+            self.assertIs(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow), True
+            )
+            preview.side_effect = TimeoutError
+            self.assertIsNone(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow)
+            )
+            loader["widgets_values"] = ["ordinary.safetensors"]
+            self.assertFalse(models.has_possible_builtin_checkpoint(workflow))
+            self.assertIs(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow), False
+            )
+            loader["widgets_values"] = [CHECKPOINT.name]
+            workflow["nodes"].append({"id": 4, "type": "OpaqueNode"})
+            preview.reset_mock()
+            self.assertFalse(models.has_possible_builtin_checkpoint(workflow))
+            self.assertIs(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow), False
+            )
+            preview.assert_not_called()
+
+        compiled["3"]["class_type"] = "CustomSave"
+        self.assertTrue(models.has_possible_builtin_checkpoint(compiled))
+        with (
+            patch.object(state, "desktop_mode", return_value=False),
+            patch.object(models, "request_json") as catalog,
+        ):
+            for evidence, expected in ((True, True), (False, False), (None, None)):
+                catalog.return_value = {"CustomSave": {"output_node": evidence}}
+                self.assertIs(
+                    models.uses_builtin_checkpoint_in_custom_output(compiled), expected
+                )
+            catalog.side_effect = TimeoutError
+            self.assertIsNone(models.uses_builtin_checkpoint_in_custom_output(compiled))
+            compiled["4"] = {
+                "class_type": "ComfySwitchNode",
+                "inputs": {"switch": False, "on_true": ["2:1", 0]},
+            }
+            compiled["3"]["inputs"]["images"] = ["4", 0]
+            catalog.reset_mock()
+            self.assertFalse(models.has_possible_builtin_checkpoint(compiled))
+            self.assertIs(
+                models.uses_builtin_checkpoint_in_custom_output(compiled), False
+            )
+            catalog.assert_not_called()
+
+    def test_native_exported_checkpoint_uses_the_reachable_instances_primitive(self):
+        instance = {
+            "id": 901,
+            "type": "bf77cb60-c635-41a4-860e-aac798eb7305",
+            "inputs": [{"name": "ckpt_name", "type": "COMBO", "link": 900}],
+        }
+        primitive = {
+            "id": 902,
+            "type": "PrimitiveNode",
+            "mode": 0,
+            "inputs": [],
+            "outputs": [{"type": "COMBO", "links": [900]}],
+            "widgets_values": [CHECKPOINT.name],
+        }
+        definition = {
+            "id": instance["type"],
+            "inputNode": {"id": -10},
+            "outputNode": {"id": -20},
+            "inputs": [{"name": "ckpt_name", "type": "COMBO", "linkIds": [22]}],
+            "outputs": [{"name": "MODEL", "type": "MODEL", "linkIds": [23]}],
+            "links": [
+                {
+                    "id": 22,
+                    "origin_id": -10,
+                    "origin_slot": 0,
+                    "target_id": 1,
+                    "target_slot": 0,
+                    "type": "COMBO",
+                },
+                {
+                    "id": 23,
+                    "origin_id": 1,
+                    "origin_slot": 0,
+                    "target_id": -20,
+                    "target_slot": 0,
+                    "type": "MODEL",
+                },
+            ],
+            "nodes": [
+                {
+                    "id": 1,
+                    "type": "CheckpointLoaderSimple",
+                    "inputs": [
+                        {
+                            "name": "ckpt_name",
+                            "type": "COMBO",
+                            "link": 22,
+                            "widget": {"name": "ckpt_name"},
+                        }
+                    ],
+                    "outputs": [{"name": "MODEL", "type": "MODEL", "links": [23]}],
+                    "widgets_values": ["ordinary.safetensors"],
+                }
+            ],
+        }
+        output = {
+            "id": 3,
+            "type": "PreviewImage",
+            "inputs": [{"name": "images", "link": 2}],
+        }
+        workflow = {
+            "nodes": [instance, primitive, output],
+            "links": [[900, 902, 0, 901, 0, "COMBO"], [2, 901, 0, 3, 0, "MODEL"]],
+            "definitions": {"subgraphs": [definition]},
+        }
+        catalog = {
+            "CheckpointLoaderSimple": {
+                "input": {
+                    "required": {
+                        "ckpt_name": [[CHECKPOINT.name, "ordinary.safetensors"]]
+                    }
+                },
+                "input_order": {"required": ["ckpt_name"]},
+                "output": ["MODEL", "CLIP", "VAE"],
+            },
+            "PreviewImage": {
+                "input": {"required": {"images": ["IMAGE"]}},
+                "output_node": True,
+            },
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            catalog_server(self, Path(directory) / "ComfyUI", catalog) as calls,
+        ):
+            for name, mode, expected in (
+                (CHECKPOINT.name, 0, True),
+                ("ordinary.safetensors", 0, False),
+                (CHECKPOINT.name, 2, True),
+                ("ordinary.safetensors", 2, False),
+                (CHECKPOINT.name, 4, False),
+            ):
+                primitive["widgets_values"] = [name]
+                primitive["mode"] = mode
+                self.assertIs(
+                    models.has_possible_builtin_checkpoint(workflow), expected
+                )
+                self.assertIs(
+                    models.uses_builtin_checkpoint_in_native_subgraph(workflow),
+                    expected,
+                )
+            self.assertEqual(calls, [("GET", "/object_info")] * 5)
+
+        primitive["widgets_values"] = [CHECKPOINT.name]
+        primitive["mode"] = 0
+        with patch.object(
+            models, "preview_workflow", side_effect=TimeoutError
+        ) as preview:
+            self.assertIsNone(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow)
+            )
+            primitive["mode"] = 2
+            self.assertTrue(models.has_possible_builtin_checkpoint(workflow))
+            self.assertIsNone(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow)
+            )
+            primitive["mode"] = 0
+            output["inputs"][0]["link"] = None
+            preview.reset_mock()
+            self.assertFalse(models.has_possible_builtin_checkpoint(workflow))
+            self.assertIs(
+                models.uses_builtin_checkpoint_in_native_subgraph(workflow), False
+            )
+            preview.assert_not_called()
+
     def test_public_dynamic_syntax_and_settled_filter_text(self):
         phrases = [
             r"Cat {brown} /* quiet */ \{braces\} \|",

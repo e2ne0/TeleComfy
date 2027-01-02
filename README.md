@@ -149,3 +149,5 @@ After a restart, the Bot resumes queued jobs and sends finished images it had ye
 - [Installation and host setup](docs/host.md) — What the installer does, models, launch profiles, backups, removal, and development
 
 TeleChant’s own source is released under the [MIT license](LICENSE). See [Third-party licenses](THIRD_PARTY_LICENSES.md) for components downloaded during setup or supplied by the host owner.
+
+If you let others use the Bot with models you added or substituted, first check that each model’s license permits that use. Follow the model’s terms for providing required license information to users or obtaining their consent.

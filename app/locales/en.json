@@ -1,4 +1,11 @@
 {
+  "sdxl_agreement": "This request uses TeleChant’s built-in SDXL model. Read the complete terms in LICENSE.md and tap “I agree” to accept them. Then press the original button again or resend your request.",
+  "sdxl_agree": "I agree",
+  "sdxl_person_required": "Only the person who made the request can accept the SDXL terms.",
+  "sdxl_agreement_retry": "Could not save your agreement. Please try the agreement button again.",
+  "sdxl_agreement_saved": "Agreement saved. Press the original button again or resend your request.",
+  "sdxl_notice_stale": "This agreement notice has expired or could not be verified. Make a new request to get a fresh notice.",
+  "sdxl_notice_retry": "Could not confirm the SDXL terms notice. Try the original button again or resend your request.",
   "host_bot_busy": "The Bot is already running or setup is in progress. Run {command} to see its current status.",
   "host_test_version": "{version} (test version)",
   "host_data_format_update": "These settings were created by a newer version. Please update TeleChant.",

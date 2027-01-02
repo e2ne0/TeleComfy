@@ -26,6 +26,7 @@ from app.chat.jobs_topic import UNKNOWN_BINDING, JobsTopics
 from app.chat.jobs_channel import JobsChannel
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
+from app.chat.sdxl_consent import SdxlConsent
 from app.chat.shared_prompts import SharedPrompts
 from app.chat.updates import handle_update
 from app.comfy import state
@@ -642,6 +643,7 @@ def _poll_bot(
     )
     command_updates = SimpleQueue()
     shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
+    sdxl_consent = SdxlConsent(state.DATA / "sdxl-consent.local.json")
 
     def is_owner(user_id):
         return registration is not None and registration.is_owner(user_id)
@@ -656,6 +658,7 @@ def _poll_bot(
             transfers=transfers,
             delivery=delivery,
             shared_prompts=shared_prompts,
+            sdxl_consent=sdxl_consent,
             covers=covers,
             is_owner=is_owner,
         )
@@ -1010,9 +1013,12 @@ def _poll_bot(
                     saved.complete()
                     recovering.pop(0)
                     continue
+                group = groups.get(saved.data["reply"]["chat_id"])
+                if group is not None:
+                    group.bot_id = profile["id"]
                 restore_job(
                     saved,
-                    groups.get(saved.data["reply"]["chat_id"]),
+                    group,
                     lambda method, fields: poll_request(api, method, fields, timeout=5)[
                         "result"
                     ],

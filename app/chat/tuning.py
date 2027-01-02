@@ -84,6 +84,8 @@ class TunePanels:
         self.group = group
         self.drafts = {}
         self.pending_edits = {}
+        self.checkpoint_checks = {}
+        self.pending_submissions = {}
         self.opening_triggers = set()
         self.requests = deque()
         self.not_before = 0
@@ -112,6 +114,8 @@ class TunePanels:
             return
         self.draining = True
         try:
+            self.finish_checkpoint_checks()
+            self.finish_submissions()
             while self.requests and time.monotonic() >= self.not_before:
                 method, fields, valid, success, failure, retry_gateway, attempt = (
                     self.requests.popleft()
@@ -180,10 +184,72 @@ class TunePanels:
         finally:
             self.draining = False
 
+    def defer_checkpoint(self, workflow, complete):
+        if self.group.checkpoint_preflight_stopping():
+            return
+        saved = getattr(self.group, "saved_jobs", None)
+        update_id = saved.update_id if saved is not None else None
+        try:
+            future = self.group.renderer.submit(
+                self.group.preflight_checkpoint, workflow
+            )
+        except RuntimeError:
+            complete(None)
+            return
+        self.group.idle.jobs.append(future)
+        self.checkpoint_checks[future] = (saved, update_id, complete)
+
+    def finish_checkpoint_checks(self):
+        for future, (saved, update_id, complete) in list(
+            self.checkpoint_checks.items()
+        ):
+            if not future.done():
+                continue
+            del self.checkpoint_checks[future]
+            if self.group.checkpoint_preflight_stopping():
+                continue
+            try:
+                result = future.result()
+            except Exception as error:
+                logging.warning(
+                    "Could not verify the SDXL checkpoint (%s)", type(error).__name__
+                )
+                result = None
+            if saved is None:
+                complete(result)
+            else:
+                previous = saved.update_id
+                saved.update_id = update_id
+                try:
+                    complete(result)
+                finally:
+                    saved.update_id = previous
+
+    def finish_submissions(self):
+        for token, (draft, queued) in list(self.pending_submissions.items()):
+            if queued is None:
+                continue
+            future, progress = queued
+            if progress.submission_started:
+                if (
+                    self.drafts.get(token) is draft
+                    and self.group.topic_sessions.usable(draft.route)
+                    and not self.close(token, draft, submitted=True)
+                ):
+                    continue
+            elif not future.done():
+                continue
+            del self.pending_submissions[token]
+
     def poll_timeout(self):
-        if self.requests:
-            return max(0, ceil(self.not_before - time.monotonic()))
-        return 25
+        timeout = (
+            max(0, ceil(self.not_before - time.monotonic())) if self.requests else 25
+        )
+        return (
+            min(timeout, 1)
+            if self.checkpoint_checks or self.pending_submissions
+            else timeout
+        )
 
     def prune(self):
         self.drafts = {
@@ -703,7 +769,7 @@ class TunePanels:
             self.answer(query, "tune_stale")
             return
         version = self.parse_revision(revision)
-        if token in self.pending_edits:
+        if token in self.pending_edits or token in self.pending_submissions:
             self.answer(query, "tune_panel_retry")
             return
         if version != draft.revision:
@@ -744,10 +810,16 @@ class TunePanels:
             ):
                 self.answer(query, "workflow_failed")
                 return
-            if not self.close(token, draft, submitted=True):
-                self.answer(query, "tune_stale")
-                return
-            self.answer(query)
+
+            answered = False
+
+            def close_for_queue():
+                nonlocal answered
+                closed = self.close(token, draft, submitted=True)
+                self.answer(query, None if closed else "tune_stale")
+                answered = True
+                return closed
+
             # Someone may have changed the source image since the panel was opened.
             hidden = self.group.covers.state(
                 self.group.chat_id, draft.route.source_image
@@ -755,9 +827,56 @@ class TunePanels:
             if hidden is None:
                 hidden = draft.source_hidden
             spoiler = hidden or self.group.spoiler_default(draft.route.source)
+            owner = user["id"] if user.get("is_bot") is not True else None
+            preflight = self.group.needs_checkpoint_preflight(workflow)
+            if preflight or self.group.has_native_checkpoint_preview(workflow):
+                self.pending_submissions[token] = (draft, None)
+                self.answer(query)
+
+                def track(queued):
+                    self.pending_submissions[token] = (draft, queued)
+
+                def complete(result):
+                    try:
+                        if (
+                            self.drafts.get(token) is draft
+                            and self.current(token, version)
+                            and output_file(draft.image_name) is not None
+                            and (
+                                draft.source is None
+                                or self.selected_exists(draft.source.selected_image)
+                            )
+                            and self.group.allow_checkpoint_result(reply, owner, result)
+                        ):
+                            self.group.queue_image_reply(
+                                reply,
+                                workflow,
+                                job,
+                                spoiler=spoiler,
+                                owner=owner,
+                                detail=True,
+                                on_queued=track,
+                            )
+                    finally:
+                        if self.pending_submissions.get(token) == (draft, None):
+                            self.pending_submissions.pop(token, None)
+
+                if preflight:
+                    self.defer_checkpoint(workflow, complete)
+                else:
+                    complete(False)
+                return
             self.group.queue_image_reply(
-                reply, workflow, job, spoiler=spoiler, owner=user["id"], detail=True
+                reply,
+                workflow,
+                job,
+                spoiler=spoiler,
+                owner=owner,
+                detail=True,
+                before_queue=close_for_queue,
             )
+            if not answered:
+                self.answer(query)
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
@@ -854,7 +973,7 @@ class TunePanels:
             ):
                 self.send(reply, "tune_stale")
                 return True
-            if token in self.pending_edits:
+            if token in self.pending_edits or token in self.pending_submissions:
                 self.send(reply, "tune_panel_retry")
                 return True
             value = parse_input(draft.field, text)

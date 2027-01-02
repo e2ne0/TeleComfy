@@ -1,4 +1,11 @@
 {
+  "sdxl_agreement": "此请求会使用 TeleChant 内置的 SDXL 模型。请阅读附件 LICENSE.md 中的完整条款，再点击“我同意”。同意后，请再次点击原来的按钮，或重新发送请求。",
+  "sdxl_agree": "我同意",
+  "sdxl_person_required": "只有提出请求的本人可以同意 SDXL 条款。",
+  "sdxl_agreement_retry": "无法保存同意记录。请再次点击同意按钮。",
+  "sdxl_agreement_saved": "已保存同意记录。请再次点击原来的按钮，或重新发送请求。",
+  "sdxl_notice_stale": "此同意通知已过期或无法验证。请重新发送请求以获得新通知。",
+  "sdxl_notice_retry": "无法确认 SDXL 条款通知。请再次点击原来的按钮，或重新发送请求。",
   "host_bot_busy": "Bot 已在运行，或正在设置。请执行 {command} 查看当前状态。",
   "host_test_version": "{version}（测试版）",
   "host_data_format_update": "这份设置由较新的版本创建，请更新 TeleChant。",

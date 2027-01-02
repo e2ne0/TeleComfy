@@ -11,6 +11,8 @@ from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryFile
+from threading import Event
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 from PIL import Image
@@ -21,6 +23,7 @@ from app.chat.jobs_topic import display_text
 from app.chat.photos import send_original, send_photo
 from app.chat.progress import Progress, SubmissionCheckpointUnavailable
 from app.chat.saved_jobs import MAX_AGE, check_image, preserve_receipts, reusable
+from app.chat.sdxl_consent import CheckpointConsentRequired, telegram_feedback
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import add_hires, output_file, place_images
@@ -34,10 +37,15 @@ from app.comfy.jobs import (
     render_image_name,
 )
 from app.comfy.models import (
+    has_possible_builtin_checkpoint,
     host_upscaler,
     load_workflow,
+    native_checkpoint_subgraphs,
+    reachable_checkpoint_subgraphs,
     restore_hires_upscalers,
     use_current_upscalers,
+    uses_builtin_checkpoint_in_custom_output,
+    uses_builtin_checkpoint_in_native_subgraph,
 )
 from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
@@ -59,6 +67,7 @@ from app.storage.output_folders import (
     write_location,
 )
 from app.workflow.canvas import HIRES_SWITCH, graph_nodes, load_graph_with_base
+from app.workflow.checkpoint_use import uses_builtin_checkpoint
 from app.workflow.content_filter import ContentFilter, normalize_term
 from app.workflow.prompts import (
     apply_group_prompts,
@@ -153,6 +162,7 @@ class Jobs:
         owner=None,
         detail=False,
         display_prompt=None,
+        batch_denied=None,
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -176,7 +186,7 @@ class Jobs:
             self.tuning.send(reply, str(error))
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
-        self.queue_image_reply(
+        return self.queue_image_reply(
             reply,
             workflow,
             job,
@@ -184,18 +194,94 @@ class Jobs:
             owner=owner,
             detail=detail,
             display_prompt=display_prompt,
+            batch_denied=batch_denied,
         )
-        return True
 
     def queue_image_reply(
-        self, reply, workflow, job, *, spoiler=False, detail=False, **submission
+        self,
+        reply,
+        workflow,
+        job,
+        *,
+        spoiler=False,
+        detail=False,
+        owner=None,
+        before_queue=None,
+        on_queued=None,
+        batch_denied=None,
+        **submission,
     ):
+        if not self.checkpoint_allowed(reply, workflow, owner):
+            return False
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow) or host_upscaler():
             job = partial(job, can_upscale=True)
         if detail:
             job = partial(job, detail=True)
-        self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
+        if batch_denied is not None:
+            job = partial(job, batch_denied=batch_denied)
+        if before_queue is not None and not before_queue():
+            return False
+        queued = self.queue_job(
+            reply, job, workflow, spoiler=spoiler, owner=owner, **submission
+        )
+        if on_queued is not None:
+            on_queued(queued)
+        return True
+
+    def needs_checkpoint_preflight(self, workflow):
+        return not uses_builtin_checkpoint(
+            workflow
+        ) and has_possible_builtin_checkpoint(workflow)
+
+    def checkpoint_result(self, workflow, *, resolved):
+        if uses_builtin_checkpoint(workflow):
+            return True
+        if not resolved:
+            return False
+        custom = uses_builtin_checkpoint_in_custom_output(workflow)
+        if custom is True:
+            return True
+        native = uses_builtin_checkpoint_in_native_subgraph(workflow)
+        if native is True:
+            return True
+        return None if custom is None or native is None else False
+
+    def checkpoint_preflight_stopping(self):
+        return self.delivery is not None and (
+            self.delivery.ending or self.delivery.stop_requested()
+        )
+
+    def has_native_checkpoint_preview(self, workflow):
+        if uses_builtin_checkpoint(workflow):
+            return False
+        definitions = native_checkpoint_subgraphs(workflow)
+        return bool(
+            definitions and reachable_checkpoint_subgraphs(workflow, definitions)
+        )
+
+    def preflight_checkpoint(self, workflow):
+        def check():
+            if self.checkpoint_preflight_stopping():
+                raise Cancelled
+
+        start_comfy(SimpleNamespace(check=check, show=lambda _text: None, tr=self.tr))
+        return self.checkpoint_result(workflow, resolved=True)
+
+    def allow_checkpoint_result(self, reply, owner, result):
+        if result is None:
+            telegram_feedback(
+                self,
+                "sendMessage",
+                {**reply, "text": self.tr("sdxl_notice_retry")},
+            )
+            return False
+        return result is False or self.sdxl_consent.require(self, reply, owner)
+
+    def checkpoint_allowed(self, reply, workflow, owner, *, resolved=False):
+        return self.allow_checkpoint_result(
+            reply, owner, self.checkpoint_result(workflow, resolved=resolved)
+        )
 
     def queue_job(self, reply, job, argument, *, display_prompt=None, **submission):
         waiting = self.idle.pending_render()
@@ -222,7 +308,10 @@ class Jobs:
                 display_prompt=display_prompt,
             )
             progress.keep(saved)
-        self.submit_job(reply, job, argument, progress, display_prompt=display_prompt)
+        future = self.submit_job(
+            reply, job, argument, progress, display_prompt=display_prompt
+        )
+        return future, progress
 
     def submit_job(
         self, reply, job, argument, progress, *, restored=False, display_prompt=None
@@ -470,6 +559,7 @@ class Jobs:
             self.forget_jobs()
             # The job can still run if sending its progress message failed.
             self.running[progress.message_id or progress] = future, progress
+        return future
 
     def retry_recoveries(self):
         for future, progress in dict(self.running.values()).items():
@@ -828,18 +918,43 @@ class Jobs:
                     text = self.tr(str(error))
                     telegram_request(self.api, "sendMessage", {**reply, "text": text})
                     return
-                for _ in range(4 if action == "again4" else 1):
-                    if (
-                        self.queue_render(
-                            reply,
-                            reroll(deepcopy(graph)),
-                            verified_positive=verified,
-                            spoiler=spoiler,
-                            owner=user_id,
-                        )
-                        is False
-                    ):
-                        break
+
+                first = reroll(deepcopy(graph))
+
+                def repeat_images():
+                    batch_denied = Event() if action == "again4" else None
+                    for index in range(4 if batch_denied is not None else 1):
+                        if batch_denied is not None and batch_denied.is_set():
+                            break
+                        if (
+                            self.queue_render(
+                                reply,
+                                first if index == 0 else reroll(deepcopy(graph)),
+                                verified_positive=verified,
+                                spoiler=spoiler,
+                                owner=user_id,
+                                batch_denied=batch_denied,
+                            )
+                            is False
+                        ):
+                            break
+
+                if action == "again4" and self.needs_checkpoint_preflight(first):
+
+                    def finish_preflight(result):
+                        thread = reply.get("message_thread_id")
+                        if (
+                            not self.is_control_topic(thread)
+                            and not self.is_unresolved_topic(thread)
+                            and thread not in self.chat_only_topics
+                            and thread not in self.topic_sessions.sessions
+                            and self.allow_checkpoint_result(reply, user_id, result)
+                        ):
+                            repeat_images()
+
+                    self.tuning.defer_checkpoint(first, finish_preflight)
+                else:
+                    repeat_images()
 
     def reply_original(self, reply, path):
         try:
@@ -860,13 +975,29 @@ class Jobs:
         content_filter=None,
         detail=False,
         managed=False,
+        batch_denied=None,
     ):
+        def admit(workflow, *, resolved=False):
+            if batch_denied is not None and batch_denied.is_set():
+                raise CheckpointConsentRequired
+            if not self.checkpoint_allowed(
+                reply, workflow, getattr(progress, "owner", None), resolved=resolved
+            ):
+                if batch_denied is not None:
+                    batch_denied.set()
+                raise CheckpointConsentRequired
+
         def work():
+            admit(workflow)
             start_comfy(progress)
             painting.enter_context(status.doing("detail" if detail else "paint"))
             folder = self.output_folder(reply)
             code = place_images(workflow, folder)
-            images = render(workflow, progress)
+            progress.admit_image_workflow = admit
+            try:
+                images = render(workflow, progress)
+            finally:
+                progress.admit_image_workflow = None
             if content_filter is not None:
                 if notice := self.check_output(images, content_filter, progress):
                     return notice
@@ -1166,6 +1297,8 @@ class Jobs:
             status.finished()
         except ObserveJob:
             raise
+        except CheckpointConsentRequired:
+            progress.close()
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
         except SavedJobExpired:

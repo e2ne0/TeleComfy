@@ -14,6 +14,7 @@ from app.chat.bot.settings_control import SettingsControl, load_settings_control
 from app.chat.bot.topic_input import TopicInputs
 from app.chat.bot.topic_panel import TopicPanel
 from app.chat.covers import CoverUpdates
+from app.chat.sdxl_consent import SdxlConsent
 from app.chat.tuning import TunePanels
 from app.comfy import state
 from app.messaging.telegram_api import request as telegram_request
@@ -44,6 +45,7 @@ class Bot(
         transfers=None,
         delivery=None,
         shared_prompts=None,
+        sdxl_consent=None,
         covers=None,
         is_owner=lambda _user_id: False,
     ):
@@ -60,6 +62,9 @@ class Bot(
         self.transfers = transfers
         self.delivery = delivery
         self.shared_prompts = shared_prompts
+        self.sdxl_consent = sdxl_consent or SdxlConsent(
+            state.DATA / "sdxl-consent.local.json"
+        )
         self.is_owner = is_owner
         self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates

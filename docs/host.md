@@ -103,9 +103,11 @@ For Desktop, add a compatible checkpoint, optional upscaler, or compatible WDTag
 
 | Item | Size |
 |---|---|
-| Default SDXL model | About 6.94 GB. The host needs enough memory |
-| Hires upscaling (optional) | About 67 MB |
-| Image to tags (optional) | About 1.26 GB |
+| SDXL Base 1.0 (default checkpoint) | About 6.94 GB. The host needs enough memory |
+| Real-ESRGAN x4plus (optional upscaler) | About 67 MB |
+| WD Tagger v3 (optional image tagging) | About 1.26 GB |
+
+Setup reuses compatible components already available. If no compatible checkpoint is available, it downloads SDXL Base 1.0 from upstream. It downloads optional components from upstream when they’re selected and needed.
 
 - After a group is activated, the owner can send `/start` again at any time to add extras. If everything is installed, the optional setup screen is hidden.
 - If disk space is low, TeleChant shows how much more space is needed before it starts a download. Image generation still works if an optional item fails to install.

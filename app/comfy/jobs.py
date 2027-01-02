@@ -128,6 +128,8 @@ def run_workflow(workflow, progress):
     progress.prompt_id = progress.process = None
     start_comfy(progress)
     use_available_models(workflow, progress)
+    if (admit := getattr(progress, "admit_image_workflow", None)) is not None:
+        admit(workflow, resolved=True)
     progress.show(progress.tr("preparing"))
     progress.check()  # Showing the text can take a while.
     check_comfy_workspace()
